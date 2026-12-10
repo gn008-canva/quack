@@ -2182,7 +2182,7 @@ class EpiMod(GemmMod):
                 )
                 cfg = config
             else:
-                from quack.gemm_runtime.autotune import select_valid_config
+                from quack.gemm_runtime.autotune import has_packed_fp4_out, select_valid_config
 
                 cfg = select_valid_config(
                     self,
@@ -2197,6 +2197,8 @@ class EpiMod(GemmMod):
                     gather_A=A_idx is not None,
                     varlen_m=varlen_m,
                     varlen_k=varlen_k,
+                    packed_out=has_packed_fp4_out((D, *(out.get(k) for k in active_outputs))),
+                    b_kn=b_kn,
                     sfd=sfd_active,
                     sfd_col=sfd_col_active,
                     sfd_min_tile_n=sfd_min_tile_n,
@@ -2205,6 +2207,8 @@ class EpiMod(GemmMod):
                     caller_sinks=caller_sinks,
                     operands=operands,
                     allow_oversized_sinks=False,
+                    split_k=split_k or 1,
+                    allow_small_m_swap=not concat_layout,
                 )
             if needs_transform_operands:
                 ctx["A_bundle"] = transform_a.bundle(A, transform_operands, cfg.tile_m, cfg.tile_k)
@@ -2376,7 +2380,11 @@ class EpiMod(GemmMod):
             if transform_a.owned_fmt is not None:
                 B_d = B  # the blob crosses kernel-native
                 n = n_full_plan = transform_a.padded_n(B)
-        from quack.gemm_runtime.autotune import active_sfd_flags, select_valid_config
+        from quack.gemm_runtime.autotune import (
+            active_sfd_flags,
+            has_packed_fp4_out,
+            select_valid_config,
+        )
 
         lead_plan = self._lead_shape(A, cu_seqlens_m, A_idx, cu_seqlens_k=cu_seqlens_k)
         caller_sinks_plan = {k: operands[k] for k in active_sinks if operands.get(k) is not None}
@@ -2419,6 +2427,8 @@ class EpiMod(GemmMod):
                 gather_A=A_idx is not None,
                 varlen_m=varlen_m,
                 varlen_k=varlen_k,
+                packed_out=has_packed_fp4_out((D, *(out.get(k) for k in active_outputs))),
+                b_kn=b_kn,
                 sfd=sfd_plan,
                 sfd_col=sfd_col_plan,
                 sfd_min_tile_n=sfd_min_tile_n_plan,
@@ -2427,6 +2437,8 @@ class EpiMod(GemmMod):
                 caller_sinks=caller_sinks_plan,
                 operands=operands,
                 allow_oversized_sinks=False,
+                split_k=split_k or 1,
+                allow_small_m_swap=not concat_layout,
             )
         dyn = dynamic_scheduler or cfg.is_dynamic_persistent
         if transform_a is not None and transform_a.owned_fmt is None and transform_a.needs_operands:

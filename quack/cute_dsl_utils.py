@@ -71,8 +71,16 @@ torch2cute_dtype_map = {
 }
 
 
-def _get_device_multiprocessor_count(device: int | torch.device | None) -> int:
-    return torch.cuda.get_device_properties(device).multi_processor_count
+def _resolve_cuda_device_index(device: int | torch.device | None) -> int:
+    if device is None:
+        return torch.cuda.current_device()
+    if isinstance(device, torch.device):
+        return torch.cuda.current_device() if device.index is None else device.index
+    return int(device)
+
+
+def _get_device_multiprocessor_count(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
 _get_device_multiprocessor_count_cached = lru_cache(_get_device_multiprocessor_count)
@@ -83,9 +91,10 @@ def get_device_multiprocessor_count(
 ) -> int:
     if isinstance(device_id, torch.Tensor):
         device_id = device_id.device
+    idx = _resolve_cuda_device_index(device_id)
     if torch.compiler.is_compiling():
-        return _get_device_multiprocessor_count(device_id)
-    return _get_device_multiprocessor_count_cached(device_id)
+        return _get_device_multiprocessor_count(idx)
+    return _get_device_multiprocessor_count_cached(idx)
 
 
 @lru_cache

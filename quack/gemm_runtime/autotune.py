@@ -52,9 +52,11 @@ from typing import NamedTuple, Optional
 import torch
 
 from quack.autotuner import AutotuneConfig, Autotuner
-from quack.cute_dsl_utils import get_device_capacity
+from quack.cute_dsl_utils import get_device_capacity, get_device_multiprocessor_count
+from quack.dsl.cpp_spec import is_static, to_static
 from quack.gemm_config import (
     GemmConfig,
+    _default_config_for_cap,
     blockscaled_config_ok,
     blockscaled_default_config,
     bucket_dim,
@@ -63,6 +65,7 @@ from quack.gemm_config import (
     cta_tile_shape_m,
     default_config,
     get_all_configs,
+    small_m_swap_config,
 )
 
 __all__ = [
@@ -77,9 +80,30 @@ __all__ = [
 ]
 
 _default_config_const = torch._dynamo.assume_constant_result(default_config)
+_default_config_for_cap_const = torch._dynamo.assume_constant_result(
+    _default_config_for_cap.__wrapped__
+)
 _bs_default_config_const = torch._dynamo.assume_constant_result(blockscaled_default_config)
 _get_device_capacity_const = torch._dynamo.assume_constant_result(get_device_capacity)
+_SMALL_M_SWAP_DENSE_DTYPES = (
+    torch.float8_e4m3fn,
+    torch.float8_e5m2,
+    torch.bfloat16,
+    torch.float16,
+)
 _NK_BINS = (128, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384)
+
+
+def _sm_count_or_none(dev: torch.device) -> Optional[int]:
+    if dev.type != "cuda" or not torch.cuda.is_available():
+        return None
+    idx = dev.index
+    if idx is not None and idx >= torch.cuda.device_count():
+        return None
+    return get_device_multiprocessor_count(dev)
+
+
+_sm_count_or_none_const = torch._dynamo.assume_constant_result(_sm_count_or_none)
 
 
 class TunedModGemm(NamedTuple):
@@ -224,6 +248,25 @@ def has_packed_fp4_out(tensors) -> bool:
     return any(isinstance(t, torch.Tensor) and t.dtype == torch.float4_e2m1fn_x2 for t in tensors)
 
 
+def _op_swap_ab_safe(op) -> bool:
+    """True only for EpiOps with an explicit swap_ab transpose contract."""
+    from quack.epilogue.ops import ColVecLoad, RowVecLoad, Scalar, TileLoad, TileStore
+
+    t = type(op)
+    if t in (Scalar, RowVecLoad, ColVecLoad):
+        return True
+    if t is TileLoad:
+        return op.epi_tile_fn is None
+    if t is TileStore:
+        return (
+            op.epi_tile_fn is None
+            and not op.gated
+            and op.store_pred_fn is None
+            and op.quant is None
+        )
+    return False
+
+
 def config_valid(
     c: GemmConfig,
     *,
@@ -308,6 +351,30 @@ def config_valid(
                 or getattr(mod, "prepass", None) is not None
             ):
                 return False
+            opt_ops = getattr(mod, "optional_operands", ())
+            for name, op in getattr(mod, "ops", {}).items():
+                if not _op_swap_ab_safe(op):
+                    active = (
+                        not op.is_inactive_value(operands.get(name))
+                        if operands is not None
+                        else name not in opt_ops
+                    )
+                    if active:
+                        return False
+            from quack.epilogue.ops import Scalar
+
+            for op in getattr(mod, "extra_ops", ()):
+                if type(op) is not Scalar:
+                    active = (
+                        not op.is_inactive_value(operands.get(op.name))
+                        if operands is not None
+                        else True
+                    )
+                    if active:
+                        return False
+            for op in getattr(mod, "output_ops", {}).values():
+                if not _op_swap_ab_safe(op):
+                    return False
         if mod.mode == "acc_pair":
             if c.tile_n % 2 != 0:
                 return False
@@ -480,6 +547,8 @@ def select_valid_config(
     gather_A: bool = False,
     varlen_m: bool = False,
     varlen_k: bool = False,
+    packed_out: bool = False,
+    b_kn: bool = True,
     sfd: bool = False,
     sfd_col: bool = False,
     sfd_min_tile_n: int = 32,
@@ -488,28 +557,17 @@ def select_valid_config(
     caller_sinks: Optional[dict] = None,
     operands: Optional[dict] = None,
     allow_oversized_sinks: bool = False,
+    split_k: int = 1,
+    allow_small_m_swap: bool = True,
+    device_capacity: Optional[int] = None,
 ) -> GemmConfig:
     """Pick the default ``GemmConfig`` for ``(mod, dev, dims)``, falling back to
     the first candidate in ``_config_space`` that satisfies ``config_valid``."""
-    cap = _get_device_capacity_const(dev)[0]
-    if blockscaled:
-        m_b = bucket_dim(m_chk, m_bins) if isinstance(m_chk, torch.SymInt) or m_bins else m_chk
-        n_b = bucket_dim(n_chk, _NK_BINS) if isinstance(n_chk, torch.SymInt) or m_bins else n_chk
-        cfg = _bs_default_config_const(m_b, n_b, device_capacity=cap)
-    elif transform_a is not None and A is not None and B is not None:
-        m_act = (
-            bucket_dim(m_chk, m_bins)
-            if (m_bins is not None or isinstance(m_chk, torch.SymInt))
-            else m_chk
-        )
-        cfg = mod._default_config(A, B, transform_a, m_act=m_act)
-    else:
-        cfg = _default_config_const(dev)
-
+    cap = _get_device_capacity_const(dev)[0] if device_capacity is None else device_capacity
     n_full = n_chk if (transform_a is not None and transform_a.owned_fmt is not None) else None
 
-    def _ok(c: GemmConfig, exact_sinks: bool) -> bool:
-        if c.swap_ab:
+    def _ok(c: GemmConfig, exact_sinks: bool, *, allow_swap: bool = False) -> bool:
+        if c.swap_ab and not allow_swap:
             return False
         return config_valid(
             c,
@@ -525,6 +583,8 @@ def select_valid_config(
             varlen_m=varlen_m,
             varlen_k=varlen_k,
             blockscaled=blockscaled,
+            packed_out=packed_out,
+            b_kn=b_kn,
             sfd=sfd,
             sfd_col=sfd_col,
             sfd_min_tile_n=sfd_min_tile_n,
@@ -537,6 +597,54 @@ def select_valid_config(
     exact_modes = (
         (True, False) if (caller_sinks and allow_oversized_sinks) else (not allow_oversized_sinks,)
     )
+    if (
+        allow_small_m_swap
+        and transform_a is None
+        and cap in (10, 11)
+        and A is not None
+        and not (varlen_m or varlen_k or gather_A or sfd or sfd_col or packed_out or active_sinks)
+        and (split_k == 1 or mod is None or not getattr(mod, "swap_at_trace", True))
+        and (blockscaled or A.dtype in _SMALL_M_SWAP_DENSE_DTYPES)
+    ):
+        m_sw = bucket_dim(m_chk, m_bins) if m_bins is not None else m_chk
+        n_sw = bucket_dim(n_chk, _NK_BINS) if m_bins is not None else n_chk
+        l_sw = A.shape[0] if A.ndim == 3 else 1
+        if is_static(m_sw, n_sw, l_sw):
+            m_i = int(to_static(m_sw))
+            n_i = int(to_static(n_sw))
+            l_i = int(to_static(l_sw))
+            if 0 < m_i <= 128 and n_i > 0:
+                min_tile_n = 64 if blockscaled else 16
+                sm_count = _sm_count_or_none_const(dev) if m_i > min_tile_n else None
+                swap_cfg = small_m_swap_config(
+                    m_i,
+                    n_i,
+                    sm_count,
+                    cap,
+                    blockscaled=blockscaled,
+                    l=l_i,
+                    split_k=split_k,
+                )
+                if swap_cfg is not None and _ok(swap_cfg, exact_modes[0], allow_swap=True):
+                    return swap_cfg
+
+    if blockscaled:
+        m_b = bucket_dim(m_chk, m_bins) if isinstance(m_chk, torch.SymInt) or m_bins else m_chk
+        n_b = bucket_dim(n_chk, _NK_BINS) if isinstance(n_chk, torch.SymInt) or m_bins else n_chk
+        cfg = _bs_default_config_const(m_b, n_b, device_capacity=cap)
+    elif transform_a is not None and A is not None and B is not None:
+        m_act = (
+            bucket_dim(m_chk, m_bins)
+            if (m_bins is not None or isinstance(m_chk, torch.SymInt))
+            else m_chk
+        )
+        cfg = mod._default_config(A, B, transform_a, m_act=m_act)
+    else:
+        cfg = (
+            _default_config_for_cap_const(cap)
+            if device_capacity is not None
+            else _default_config_const(dev)
+        )
     cands = None
     for exact_sinks in exact_modes:
         if _ok(cfg, exact_sinks):
